@@ -1,3 +1,4 @@
 llm_env/
 chroma_db/
 __pycache__/
+*.pdf

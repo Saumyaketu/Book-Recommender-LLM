@@ -13,6 +13,7 @@ llm = ChatOllama(model="llama3.2")
 reranker = CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2")
 
 books = pd.read_csv("data/books_with_emotions.csv")
+books["isbn13_str"] = books["isbn13"].astype(str).str.split(".").str[0].str.strip()
 books["large_thumbnail"] = books["thumbnail"] + "&fife=w800"
 books["large_thumbnail"] = np.where(
     books["large_thumbnail"].isna(),
@@ -42,26 +43,35 @@ def search_chroma_db(query: str, category: str = "All") -> str:
     
     global CURRENT_BOOKS_DF
     recs = db_books.similarity_search(query, k=500)
-    books_list = [str(rec.page_content.strip('"').split()[0]).strip() for rec in recs]
-    books["isbn13_str"] = books["isbn13"].astype(str).str.split('.').str[0].str.strip()
+    books_list = list(dict.fromkeys(
+        str(rec.page_content.strip('"').split()[0]).strip() for rec in recs
+    ))
+    rank_map = {isbn: rank for rank, isbn in enumerate(books_list)}
 
-    book_recs = books[books["isbn13_str"].isin(books_list)].copy()
-    if category != "All":
-        book_recs = book_recs[book_recs["simple_categories"] == category]
-        
-    candidates = book_recs.head(40).copy()
-    
+    book_recs = books[books["isbn13_str"].isin(rank_map)].copy()
+    book_recs["_sim_rank"] = book_recs["isbn13_str"].map(rank_map)
+    book_recs.sort_values(by="_sim_rank", inplace=True)
+
+    category_clean = (category or "All").strip()
+    if category_clean and category_clean.lower() != "all":
+        book_recs = book_recs[book_recs["simple_categories"].str.lower() == category_clean.lower()]
+
+    candidates = book_recs.drop(columns=["_sim_rank"]).head(40).copy()
+
     if not candidates.empty:
         print("[CROSS-ENCODER]: Re-ranking candidates for high relevance...")
         pairs = [[query, f"{row['title']}: {str(row['description'])}"] for _, row in candidates.iterrows()]
-        
+
         scores = reranker.predict(pairs)
         candidates["cross_score"] = scores
-        
+
         candidates.sort_values(by="cross_score", ascending=False, inplace=True)
-        
+
     CURRENT_BOOKS_DF = candidates.head(16).copy()
-    
+
+    if CURRENT_BOOKS_DF.empty:
+        return f"No books found matching '{query}' (Category: {category_clean})."
+
     summary = "Retrieved Books:\n"
     for _, row in CURRENT_BOOKS_DF.iterrows():
         desc = str(row['description']).split()[:15]
@@ -73,26 +83,31 @@ def search_chroma_db(query: str, category: str = "All") -> str:
 def filter_by_emotion(tone: str) -> str:
     """
     Sorts the currently retrieved books by an emotional tone.
-    Allowed tones: 'Happy', 'Surprise', 'Angry', 'Suspenseful', 'Sad'.
+    Allowed tones: 'Happy', 'Surprising', 'Angry', 'Suspenseful', 'Sad'.
     Call this tool AFTER search_chroma_db if the user specifies an emotion.
     """
     print(f"\n[AGENT ACTION]: Filtering current results by emotion: '{tone}'...")
-    
+
     global CURRENT_BOOKS_DF
     if CURRENT_BOOKS_DF.empty:
         return "No books retrieved yet. Call search_chroma_db first."
-        
-    if tone == "Happy":
-        CURRENT_BOOKS_DF.sort_values(by="joy", ascending=False, inplace=True)
-    elif tone == "Surprise":
-        CURRENT_BOOKS_DF.sort_values(by="surprise", ascending=False, inplace=True)
-    elif tone == "Angry":
-        CURRENT_BOOKS_DF.sort_values(by="anger", ascending=False, inplace=True)
-    elif tone == "Suspenseful":
-        CURRENT_BOOKS_DF.sort_values(by="fear", ascending=False, inplace=True)
-    elif tone == "Sad":
-        CURRENT_BOOKS_DF.sort_values(by="sadness", ascending=False, inplace=True)
-        
+
+    tone_to_column = {
+        "happy": "joy",
+        "surprise": "surprise",
+        "surprising": "surprise",
+        "angry": "anger",
+        "suspenseful": "fear",
+        "sad": "sadness",
+    }
+    column = tone_to_column.get((tone or "").strip().lower())
+    if column is None:
+        return (
+            f"Unsupported tone '{tone}'. "
+            "Use one of: Happy, Surprising, Angry, Suspenseful, Sad."
+        )
+
+    CURRENT_BOOKS_DF.sort_values(by=column, ascending=False, inplace=True)
     return f"Successfully sorted the current books by {tone}."
 
 
@@ -109,16 +124,20 @@ def recommend_books(query: str, category: str, tone: str, history: list):
     if history is None:
         history = []
 
+    if not query or not query.strip():
+        return [], history, ""
+
     system_prompt = (
         "You are an expert book recommender. You have access to tools. "
         "You MUST use 'search_chroma_db' to find books. "
         "If a specific emotion is requested, you MUST use 'filter_by_emotion' afterwards. "
         "Once tools are executed, write a 2-3 sentence explanation of why you chose these specific books."
     )
-    
+
     messages = [{"role": "system", "content": system_prompt}]
     for msg in history:
-        messages.append(msg)
+        if isinstance(msg, dict) and "role" in msg and "content" in msg:
+            messages.append({"role": msg["role"], "content": msg["content"]})
         
     user_instruction = f"User Request: {query}\nCategory: {category}\nEmotion: {tone}"
     messages.append({"role": "user", "content": user_instruction})
